@@ -1,0 +1,93 @@
+name: Build iOS Client
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+
+    steps:
+      - name: Download private source
+        uses: actions/checkout@v4
+        with:
+          repository: gdaV666/knock-ios
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: private-source
+
+      - name: Prepare source
+        run: |
+          set -e
+          mkdir -p build-src
+          ZIP=$(find private-source -type f -name '*.zip' | head -n 1)
+          if [ -z "$ZIP" ]; then
+            echo "No ZIP file found in private repository"
+            exit 1
+          fi
+          unzip -q "$ZIP" -d build-src
+
+      - name: Prepare Xcode project
+        run: |
+          set -e
+          if find build-src -name project.yml | grep -q .; then
+            brew install xcodegen
+            cd "$(dirname "$(find build-src -name project.yml | head -n 1)")"
+            xcodegen generate
+          fi
+
+      - name: Build unsigned IPA
+        run: |
+          set -e
+          PROJECT=$(find build-src -name '*.xcodeproj' -print -quit)
+          WORKSPACE=$(find build-src -name '*.xcworkspace' -print -quit)
+
+          if [ -n "$WORKSPACE" ]; then
+            TARGET=(-workspace "$WORKSPACE")
+          elif [ -n "$PROJECT" ]; then
+            TARGET=(-project "$PROJECT")
+          else
+            echo "No Xcode project or workspace found"
+            exit 1
+          fi
+
+          LIST=$(xcodebuild -list -json "${TARGET[@]}")
+          SCHEME=$(echo "$LIST" | python3 -c '
+          import json,sys
+          d=json.load(sys.stdin)
+          k="workspace" if "workspace" in d else "project"
+          print(d[k]["schemes"][0])
+          ')
+
+          xcodebuild "${TARGET[@]}" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build-output \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+          APP=$(find build-output/Build/Products/Release-iphoneos \
+            -maxdepth 1 -name '*.app' -print -quit)
+
+          if [ -z "$APP" ]; then
+            echo "Build succeeded but no .app was found"
+            exit 1
+          fi
+
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          ditto -c -k --sequesterRsrc --keepParent Payload MobileClient.ipa
+
+      - name: Upload IPA to private repository
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          TAG="ios-build-${GITHUB_RUN_ID}"
+          gh release create "$TAG" MobileClient.ipa \
+            --repo gdaV666/knock-ios \
+            --title "iOS Build ${GITHUB_RUN_ID}" \
+            --notes "Unsigned iOS IPA build."
