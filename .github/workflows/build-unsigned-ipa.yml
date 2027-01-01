@@ -1,5 +1,4 @@
-
-name: Build Knock iOS unsigned IPA
+name: Build iOS App
 
 on:
   workflow_dispatch:
@@ -15,31 +14,28 @@ jobs:
     runs-on: macos-15
 
     steps:
-      # 1. 获取公开构建仓库
-      - name: Checkout public build repository
+      - name: Checkout build configuration
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
 
-      # 2. 获取私有源码仓库
-      - name: Checkout private source repository
+      - name: Download private source
         uses: actions/checkout@v4
         with:
-          repository: gdaV666/knock-ios
+          repository: ${{ secrets.SOURCE_REPOSITORY }}
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
           path: private-source
           fetch-depth: 1
           persist-credentials: false
 
-      # 3. 自动寻找私有仓库中的源码 ZIP
-      - name: Find and extract private source ZIP
+      - name: Extract source archive
         shell: bash
         run: |
           set -euo pipefail
 
           SOURCE_REPO="$GITHUB_WORKSPACE/private-source"
+          SOURCE_TMP="$RUNNER_TEMP/ios-source"
 
           ARCHIVES=()
+
           while IFS= read -r archive; do
             ARCHIVES+=("$archive")
           done < <(
@@ -51,22 +47,18 @@ jobs:
           )
 
           if [ "${#ARCHIVES[@]}" -ne 1 ]; then
-            echo "ERROR: Expected exactly one source ZIP in private repository root."
+            echo "ERROR: Expected exactly one source ZIP."
             printf '%s\n' "${ARCHIVES[@]}"
             exit 1
           fi
 
-          ARCHIVE="${ARCHIVES[0]}"
-          SOURCE_TMP="$RUNNER_TEMP/knock-source"
-
           rm -rf "$SOURCE_TMP"
           mkdir -p "$SOURCE_TMP"
 
-          echo "Using source archive: $(basename "$ARCHIVE")"
-
-          /usr/bin/unzip -q "$ARCHIVE" -d "$SOURCE_TMP"
+          /usr/bin/unzip -q "${ARCHIVES[0]}" -d "$SOURCE_TMP"
 
           PROJECT_FILES=()
+
           while IFS= read -r project; do
             PROJECT_FILES+=("$project")
           done < <(
@@ -79,7 +71,6 @@ jobs:
 
           if [ "${#PROJECT_FILES[@]}" -ne 1 ]; then
             echo "ERROR: Expected exactly one project.yml."
-            printf '%s\n' "${PROJECT_FILES[@]}"
             exit 1
           fi
 
@@ -93,29 +84,17 @@ jobs:
           echo "Source version: $VERSION"
           echo "SOURCE_VERSION=$VERSION" >> "$GITHUB_ENV"
 
-          # 将源码放入公开构建仓库的临时工作目录。
-          # 不提交源码，也不上传源码 ZIP 到公开仓库。
-          find "$GITHUB_WORKSPACE" \
-            -mindepth 1 \
-            -maxdepth 1 \
-            ! -name .git \
-            ! -name private-source \
-            -exec rm -rf {} +
-
           rsync -a "$SOURCE_ROOT/" "$GITHUB_WORKSPACE/"
 
           test -f project.yml
           test -f VERSION
 
-      # 4. 检查源码和逆向工程工具
-      - name: Validate source checkpoint
+      - name: Validate source
         shell: bash
         run: |
           set -euo pipefail
 
           VERSION="$(tr -d '\r\n' < VERSION)"
-
-          test -n "$VERSION"
 
           grep -Fq \
             "MARKETING_VERSION: \"${VERSION%-dev}\"" \
@@ -128,14 +107,12 @@ jobs:
 
           bash -n Tests/*.sh
 
-      # 5. 协议与模块测试
-      - name: Run protocol smoke tests
+      - name: Run smoke tests
         shell: bash
         run: |
           set -euo pipefail
           ./Tests/run-all-smoke.sh
 
-      # 6. 选择 Xcode
       - name: Select Xcode
         shell: bash
         run: |
@@ -143,22 +120,13 @@ jobs:
           sudo xcode-select -s /Applications/Xcode_16.4.app
           xcodebuild -version
 
-      # 7. 安装 XcodeGen
       - name: Install XcodeGen
-        shell: bash
-        run: |
-          set -euo pipefail
-          brew install xcodegen
+        run: brew install xcodegen
 
-      # 8. 生成 Xcode 工程
       - name: Generate Xcode project
-        shell: bash
-        run: |
-          set -euo pipefail
-          xcodegen generate
+        run: xcodegen generate
 
-      # 9. 编译 iOS 未签名应用
-      - name: Build unsigned iOS app
+      - name: Build unsigned app
         shell: bash
         run: |
           set -euo pipefail
@@ -175,8 +143,7 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             build
 
-      # 10. 打包 IPA
-      - name: Package unsigned IPA
+      - name: Package iOS app
         shell: bash
         run: |
           set -euo pipefail
@@ -186,19 +153,17 @@ jobs:
           test -d "$APP_PATH"
 
           mkdir -p build/ipa/Payload
-
-          cp -R "$APP_PATH" build/ipa/Payload/
+          cp -R "$APP_PATH" build/ipa/Payload/ios-client.app
 
           cd build/ipa
 
-          /usr/bin/zip -qry ../../KnockIOS-unsigned.ipa Payload
+          /usr/bin/zip -qry ../../ios-client.ipa Payload
 
           cd ../..
 
-          /usr/bin/unzip -t KnockIOS-unsigned.ipa
+          /usr/bin/unzip -t ios-client.ipa
 
-          shasum -a 256 KnockIOS-unsigned.ipa \
-            > KnockIOS-unsigned.ipa.sha256
+          shasum -a 256 ios-client.ipa > ios-client.ipa.sha256
 
           BUNDLE_ID=$(/usr/libexec/PlistBuddy \
             -c 'Print :CFBundleIdentifier' \
@@ -208,18 +173,17 @@ jobs:
             echo "version=$(tr -d '\r\n' < VERSION)"
             echo "commit=${GITHUB_SHA}"
             echo "bundle_id=${BUNDLE_ID}"
-            echo "artifact=KnockIOS-unsigned.ipa"
-            echo "sha256=$(awk '{print $1}' KnockIOS-unsigned.ipa.sha256)"
-          } > KnockIOS-build-manifest.txt
+            echo "artifact=ios-client.ipa"
+            echo "sha256=$(awk '{print $1}' ios-client.ipa.sha256)"
+          } > build-manifest.txt
 
-      # 11. 上传构建产物
-      - name: Upload unsigned IPA
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: KnockIOS-unsigned-IPA
+          name: iOS-Unsigned-Build
           path: |
-            KnockIOS-unsigned.ipa
-            KnockIOS-unsigned.ipa.sha256
-            KnockIOS-build-manifest.txt
+            ios-client.ipa
+            ios-client.ipa.sha256
+            build-manifest.txt
           if-no-files-found: error
           retention-days: 14
