@@ -35,38 +35,17 @@ jobs:
 
           SOURCE_REPO="$GITHUB_WORKSPACE/private-source"
 
-          echo "Repository: ${{ secrets.SOURCE_REPOSITORY }}"
-          echo "Expected branch: main"
-
           test -d "$SOURCE_REPO"
 
           cd "$SOURCE_REPO"
 
-          echo "Checked out commit:"
-          git rev-parse HEAD
-
-          echo "Checked out branch:"
-          git branch --show-current || true
-
-          echo "Root files:"
-          ls -lah
-
-          echo "ZIP files:"
-          find . -type d -name .git -prune -o \
-            -type f -iname '*.zip' -print
-
-          echo "Project files:"
-          find . -type d -name .git -prune -o \
-            -type f -name project.yml -print
-
           ZIP_COUNT="$(find . -type d -name .git -prune -o \
             -type f -iname '*.zip' -print | awk 'END {print NR+0}')"
 
-          echo "ZIP count: $ZIP_COUNT"
+          echo "Private source archive count: $ZIP_COUNT"
 
           if [ "$ZIP_COUNT" -eq 0 ]; then
-            echo "ERROR: No ZIP exists in the checked-out private repository."
-            echo "Check the repository secret, token access and committed branch."
+            echo "ERROR: No source ZIP found."
             exit 1
           fi
 
@@ -89,14 +68,10 @@ jobs:
 
           if [ "$ARCHIVE_COUNT" -ne 1 ]; then
             echo "ERROR: Expected exactly one source ZIP."
-            cat "$ARCHIVE_LIST"
             exit 1
           fi
 
           ARCHIVE="$(cat "$ARCHIVE_LIST")"
-
-          echo "Source archive: $(basename "$ARCHIVE")"
-          ls -lh "$ARCHIVE"
 
           /usr/bin/unzip -t "$ARCHIVE"
 
@@ -113,8 +88,6 @@ jobs:
 
           if [ "$PROJECT_COUNT" -ne 1 ]; then
             echo "ERROR: Expected exactly one project.yml."
-            echo "Found: $PROJECT_COUNT"
-            cat "$PROJECT_LIST"
             exit 1
           fi
 
@@ -130,7 +103,6 @@ jobs:
             exit 1
           fi
 
-          echo "Source version: $VERSION"
           echo "SOURCE_VERSION=$VERSION" >> "$GITHUB_ENV"
 
           rsync -a "$SOURCE_ROOT/" "$GITHUB_WORKSPACE/"
@@ -285,13 +257,56 @@ jobs:
             echo "sha256=$(awk '{print $1}' ios-client.ipa.sha256)"
           } > build-manifest.txt
 
-      - name: Upload iOS build artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: iOS-Unsigned-Build
-          path: |
-            ios-client.ipa
-            ios-client.ipa.sha256
-            build-manifest.txt
-          if-no-files-found: error
-          retention-days: 14
+      - name: Upload IPA to private repository Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}
+          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "ERROR: PRIVATE_RELEASE_TOKEN is missing."
+            exit 1
+          fi
+
+          if [ -z "${SOURCE_REPOSITORY:-}" ]; then
+            echo "ERROR: SOURCE_REPOSITORY is missing."
+            exit 1
+          fi
+
+          test -s ios-client.ipa
+          test -s ios-client.ipa.sha256
+          test -s build-manifest.txt
+
+          VERSION="$(tr -d '\r\n' < VERSION)"
+
+          RELEASE_TAG="ios-${VERSION}-build-${GITHUB_RUN_NUMBER}"
+
+          RELEASE_TITLE="iOS ${VERSION} - Build ${GITHUB_RUN_NUMBER}"
+
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+
+          cat > "$NOTES_FILE" <<EOF
+          Automated iOS build.
+
+          Version: ${VERSION}
+          Build number: ${GITHUB_RUN_NUMBER}
+          Commit: ${GITHUB_SHA}
+          Bundle ID: $(/usr/libexec/PlistBuddy \
+            -c 'Print :CFBundleIdentifier' \
+            "build/DerivedData/Build/Products/Release-iphoneos/"*.app/Info.plist)
+          
+          This is an unsigned IPA. Signing is required before installation.
+          EOF
+
+          gh release create "$RELEASE_TAG" \
+            ios-client.ipa \
+            ios-client.ipa.sha256 \
+            build-manifest.txt \
+            --repo "$SOURCE_REPOSITORY" \
+            --title "$RELEASE_TITLE" \
+            --notes-file "$NOTES_FILE"
+
+          echo "Private release upload completed."
+          echo "Release tag: $RELEASE_TAG"
