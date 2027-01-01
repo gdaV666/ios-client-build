@@ -18,16 +18,59 @@ jobs:
       - name: Checkout build repository
         uses: actions/checkout@v4
 
-      - name: Download private source repository
+      - name: Checkout private source
         uses: actions/checkout@v4
         with:
           repository: ${{ secrets.SOURCE_REPOSITORY }}
+          ref: main
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
           path: private-source
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Locate source and extract when needed
+      - name: Diagnose private source checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SOURCE_REPO="$GITHUB_WORKSPACE/private-source"
+
+          echo "Repository: ${{ secrets.SOURCE_REPOSITORY }}"
+          echo "Expected branch: main"
+
+          test -d "$SOURCE_REPO"
+
+          cd "$SOURCE_REPO"
+
+          echo "Checked out commit:"
+          git rev-parse HEAD
+
+          echo "Checked out branch:"
+          git branch --show-current || true
+
+          echo "Root files:"
+          ls -lah
+
+          echo "ZIP files:"
+          find . -type d -name .git -prune -o \
+            -type f -iname '*.zip' -print
+
+          echo "Project files:"
+          find . -type d -name .git -prune -o \
+            -type f -name project.yml -print
+
+          ZIP_COUNT="$(find . -type d -name .git -prune -o \
+            -type f -iname '*.zip' -print | awk 'END {print NR+0}')"
+
+          echo "ZIP count: $ZIP_COUNT"
+
+          if [ "$ZIP_COUNT" -eq 0 ]; then
+            echo "ERROR: No ZIP exists in the checked-out private repository."
+            echo "Check the repository secret, token access and committed branch."
+            exit 1
+          fi
+
+      - name: Locate and extract source
         shell: bash
         run: |
           set -euo pipefail
@@ -37,10 +80,6 @@ jobs:
           ARCHIVE_LIST="$RUNNER_TEMP/source-archives.txt"
           PROJECT_LIST="$RUNNER_TEMP/source-projects.txt"
 
-          test -d "$SOURCE_REPO"
-
-          echo "Inspecting private source repository..."
-
           find "$SOURCE_REPO" \
             -type d -name .git -prune -o \
             -type f -iname '*.zip' -print \
@@ -48,31 +87,25 @@ jobs:
 
           ARCHIVE_COUNT="$(awk 'END {print NR+0}' "$ARCHIVE_LIST")"
 
-          if [ "$ARCHIVE_COUNT" -gt 1 ]; then
-            echo "ERROR: Multiple source ZIP files found."
+          if [ "$ARCHIVE_COUNT" -ne 1 ]; then
+            echo "ERROR: Expected exactly one source ZIP."
             cat "$ARCHIVE_LIST"
             exit 1
           fi
 
-          if [ "$ARCHIVE_COUNT" -eq 1 ]; then
-            ARCHIVE="$(cat "$ARCHIVE_LIST")"
+          ARCHIVE="$(cat "$ARCHIVE_LIST")"
 
-            echo "Source ZIP found. Extracting..."
+          echo "Source archive: $(basename "$ARCHIVE")"
+          ls -lh "$ARCHIVE"
 
-            rm -rf "$SOURCE_TMP"
-            mkdir -p "$SOURCE_TMP"
+          /usr/bin/unzip -t "$ARCHIVE"
 
-            /usr/bin/unzip -q "$ARCHIVE" -d "$SOURCE_TMP"
+          rm -rf "$SOURCE_TMP"
+          mkdir -p "$SOURCE_TMP"
 
-            SEARCH_ROOT="$SOURCE_TMP"
-          else
-            echo "No ZIP found. Checking for source files directly..."
+          /usr/bin/unzip -q "$ARCHIVE" -d "$SOURCE_TMP"
 
-            SEARCH_ROOT="$SOURCE_REPO"
-          fi
-
-          find "$SEARCH_ROOT" \
-            -type d -name .git -prune -o \
+          find "$SOURCE_TMP" \
             -type f -name project.yml -print \
             | sort > "$PROJECT_LIST"
 
@@ -88,10 +121,7 @@ jobs:
           PROJECT_PATH="$(cat "$PROJECT_LIST")"
           SOURCE_ROOT="$(dirname "$PROJECT_PATH")"
 
-          if [ ! -f "$SOURCE_ROOT/VERSION" ]; then
-            echo "ERROR: VERSION file missing."
-            exit 1
-          fi
+          test -f "$SOURCE_ROOT/VERSION"
 
           VERSION="$(tr -d '\r\n' < "$SOURCE_ROOT/VERSION")"
 
@@ -108,7 +138,7 @@ jobs:
           test -f project.yml
           test -f VERSION
 
-          echo "Source preparation completed."
+          echo "Source extraction completed."
 
       - name: Validate source
         shell: bash
@@ -158,19 +188,21 @@ jobs:
         run: |
           set -euo pipefail
 
-          PROJECTS=()
+          PROJECT_LIST="$RUNNER_TEMP/xcode-projects.txt"
 
-          while IFS= read -r item; do
-            PROJECTS+=("$item")
-          done < <(find . -maxdepth 2 -type d -name '*.xcodeproj' -print)
+          find . -maxdepth 2 -type d \
+            -name '*.xcodeproj' -print \
+            | sort > "$PROJECT_LIST"
 
-          if [ "${#PROJECTS[@]}" -ne 1 ]; then
+          PROJECT_COUNT="$(awk 'END {print NR+0}' "$PROJECT_LIST")"
+
+          if [ "$PROJECT_COUNT" -ne 1 ]; then
             echo "ERROR: Expected exactly one Xcode project."
-            printf '%s\n' "${PROJECTS[@]}"
+            cat "$PROJECT_LIST"
             exit 1
           fi
 
-          PROJECT="${PROJECTS[0]}"
+          PROJECT="$(cat "$PROJECT_LIST")"
 
           xcodebuild -list -json -project "$PROJECT" \
             > "$RUNNER_TEMP/xcode-list.json"
@@ -187,7 +219,7 @@ jobs:
           echo "PROJECT_PATH=$PROJECT" >> "$GITHUB_ENV"
           echo "BUILD_SCHEME=$SCHEME" >> "$GITHUB_ENV"
 
-          echo "Xcode project and scheme discovered."
+          echo "Project and scheme discovered."
 
       - name: Build unsigned iOS app
         shell: bash
@@ -212,7 +244,6 @@ jobs:
           set -euo pipefail
 
           PRODUCTS="build/DerivedData/Build/Products/Release-iphoneos"
-
           APP_LIST="$RUNNER_TEMP/app-list.txt"
 
           find "$PRODUCTS" \
@@ -232,19 +263,15 @@ jobs:
           APP_PATH="$(cat "$APP_LIST")"
 
           mkdir -p build/ipa/Payload
-
           cp -R "$APP_PATH" build/ipa/Payload/
 
           cd build/ipa
-
           /usr/bin/zip -qry ../../ios-client.ipa Payload
-
           cd ../..
 
           /usr/bin/unzip -t ios-client.ipa
 
-          shasum -a 256 ios-client.ipa \
-            > ios-client.ipa.sha256
+          shasum -a 256 ios-client.ipa > ios-client.ipa.sha256
 
           BUNDLE_ID=$(/usr/libexec/PlistBuddy \
             -c 'Print :CFBundleIdentifier' \
