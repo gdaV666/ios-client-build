@@ -27,19 +27,19 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Find and extract source ZIP
+      - name: Locate source and extract when needed
         shell: bash
         run: |
-          set -eo pipefail
+          set -euo pipefail
 
           SOURCE_REPO="$GITHUB_WORKSPACE/private-source"
           SOURCE_TMP="$RUNNER_TEMP/ios-source"
           ARCHIVE_LIST="$RUNNER_TEMP/source-archives.txt"
+          PROJECT_LIST="$RUNNER_TEMP/source-projects.txt"
 
-          if [ ! -d "$SOURCE_REPO" ]; then
-            echo "ERROR: Private source repository was not checked out."
-            exit 1
-          fi
+          test -d "$SOURCE_REPO"
+
+          echo "Inspecting private source repository..."
 
           find "$SOURCE_REPO" \
             -type d -name .git -prune -o \
@@ -48,41 +48,39 @@ jobs:
 
           ARCHIVE_COUNT="$(awk 'END {print NR+0}' "$ARCHIVE_LIST")"
 
-          echo "ZIP files found: $ARCHIVE_COUNT"
-
-          if [ "$ARCHIVE_COUNT" -eq 0 ]; then
-            echo "ERROR: No source ZIP found."
-            echo "Check the private repository and ZIP upload location."
-            exit 1
-          fi
-
           if [ "$ARCHIVE_COUNT" -gt 1 ]; then
             echo "ERROR: Multiple source ZIP files found."
             cat "$ARCHIVE_LIST"
             exit 1
           fi
 
-          ARCHIVE="$(cat "$ARCHIVE_LIST")"
+          if [ "$ARCHIVE_COUNT" -eq 1 ]; then
+            ARCHIVE="$(cat "$ARCHIVE_LIST")"
 
-          echo "Selected source archive: $(basename "$ARCHIVE")"
+            echo "Source ZIP found. Extracting..."
 
-          rm -rf "$SOURCE_TMP"
-          mkdir -p "$SOURCE_TMP"
+            rm -rf "$SOURCE_TMP"
+            mkdir -p "$SOURCE_TMP"
 
-          /usr/bin/unzip -q "$ARCHIVE" -d "$SOURCE_TMP"
+            /usr/bin/unzip -q "$ARCHIVE" -d "$SOURCE_TMP"
 
-          PROJECT_LIST="$RUNNER_TEMP/project-paths.txt"
+            SEARCH_ROOT="$SOURCE_TMP"
+          else
+            echo "No ZIP found. Checking for source files directly..."
 
-          find "$SOURCE_TMP" \
-            -maxdepth 5 \
-            -type f \
-            -name project.yml \
-            -print > "$PROJECT_LIST"
+            SEARCH_ROOT="$SOURCE_REPO"
+          fi
+
+          find "$SEARCH_ROOT" \
+            -type d -name .git -prune -o \
+            -type f -name project.yml -print \
+            | sort > "$PROJECT_LIST"
 
           PROJECT_COUNT="$(awk 'END {print NR+0}' "$PROJECT_LIST")"
 
           if [ "$PROJECT_COUNT" -ne 1 ]; then
             echo "ERROR: Expected exactly one project.yml."
+            echo "Found: $PROJECT_COUNT"
             cat "$PROJECT_LIST"
             exit 1
           fi
@@ -90,7 +88,10 @@ jobs:
           PROJECT_PATH="$(cat "$PROJECT_LIST")"
           SOURCE_ROOT="$(dirname "$PROJECT_PATH")"
 
-          test -f "$SOURCE_ROOT/VERSION"
+          if [ ! -f "$SOURCE_ROOT/VERSION" ]; then
+            echo "ERROR: VERSION file missing."
+            exit 1
+          fi
 
           VERSION="$(tr -d '\r\n' < "$SOURCE_ROOT/VERSION")"
 
@@ -107,7 +108,7 @@ jobs:
           test -f project.yml
           test -f VERSION
 
-          echo "Source extraction completed."
+          echo "Source preparation completed."
 
       - name: Validate source
         shell: bash
@@ -152,14 +153,50 @@ jobs:
           set -euo pipefail
           xcodegen generate
 
+      - name: Discover project and scheme
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PROJECTS=()
+
+          while IFS= read -r item; do
+            PROJECTS+=("$item")
+          done < <(find . -maxdepth 2 -type d -name '*.xcodeproj' -print)
+
+          if [ "${#PROJECTS[@]}" -ne 1 ]; then
+            echo "ERROR: Expected exactly one Xcode project."
+            printf '%s\n' "${PROJECTS[@]}"
+            exit 1
+          fi
+
+          PROJECT="${PROJECTS[0]}"
+
+          xcodebuild -list -json -project "$PROJECT" \
+            > "$RUNNER_TEMP/xcode-list.json"
+
+          SCHEME="$(python3 -c '
+          import json,sys
+          data=json.load(open(sys.argv[1]))
+          schemes=data.get("project",{}).get("schemes",[])
+          if len(schemes)!=1:
+              raise SystemExit("Expected exactly one shared scheme")
+          print(schemes[0])
+          ' "$RUNNER_TEMP/xcode-list.json")"
+
+          echo "PROJECT_PATH=$PROJECT" >> "$GITHUB_ENV"
+          echo "BUILD_SCHEME=$SCHEME" >> "$GITHUB_ENV"
+
+          echo "Xcode project and scheme discovered."
+
       - name: Build unsigned iOS app
         shell: bash
         run: |
           set -euo pipefail
 
           xcodebuild \
-            -project KnockIOS.xcodeproj \
-            -scheme KnockIOS \
+            -project "$PROJECT_PATH" \
+            -scheme "$BUILD_SCHEME" \
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
@@ -174,9 +211,25 @@ jobs:
         run: |
           set -euo pipefail
 
-          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/KnockIOS.app"
+          PRODUCTS="build/DerivedData/Build/Products/Release-iphoneos"
 
-          test -d "$APP_PATH"
+          APP_LIST="$RUNNER_TEMP/app-list.txt"
+
+          find "$PRODUCTS" \
+            -maxdepth 1 \
+            -type d \
+            -name '*.app' \
+            -print > "$APP_LIST"
+
+          APP_COUNT="$(awk 'END {print NR+0}' "$APP_LIST")"
+
+          if [ "$APP_COUNT" -ne 1 ]; then
+            echo "ERROR: Expected exactly one built app."
+            cat "$APP_LIST"
+            exit 1
+          fi
+
+          APP_PATH="$(cat "$APP_LIST")"
 
           mkdir -p build/ipa/Payload
 
