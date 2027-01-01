@@ -1,9 +1,10 @@
+
 name: Build unsigned iOS IPA
 
 on:
   workflow_dispatch:
   push:
-    branches: [ "main" ]
+    branches: ["main"]
 
 permissions:
   contents: read
@@ -11,72 +12,116 @@ permissions:
 jobs:
   build:
     runs-on: macos-15
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Expand uploaded source ZIP when present
+      - name: Expand uploaded source ZIP
         shell: bash
         run: |
           set -euo pipefail
+
           ARCHIVES=()
-          while IFS= read -r archive_path; do ARCHIVES+=("$archive_path"); done < <(find . -maxdepth 1 -type f -name 'KnockIOS-v*-dev-source.zip' -print | sort)
+          while IFS= read -r archive_path; do
+            ARCHIVES+=("$archive_path")
+          done < <(find . -maxdepth 1 -type f -iname '*.zip' -print | sort)
+
           if [ "${#ARCHIVES[@]}" -gt 1 ]; then
-            echo "Found more than one source ZIP; keep only the newest intended archive at repository root." >&2
+            echo "ERROR: More than one ZIP found at repository root." >&2
             printf '%s\n' "${ARCHIVES[@]}" >&2
             exit 1
           fi
+
           if [ "${#ARCHIVES[@]}" -eq 1 ]; then
             ARCHIVE="${ARCHIVES[0]}"
-            SOURCE_TMP="${RUNNER_TEMP}/knock-source"
+            SOURCE_TMP="${RUNNER_TEMP}/ios-source"
+
             rm -rf "$SOURCE_TMP"
             mkdir -p "$SOURCE_TMP"
             /usr/bin/unzip -q "$ARCHIVE" -d "$SOURCE_TMP"
+
             PROJECT_FILES=()
-            while IFS= read -r project_path; do PROJECT_FILES+=("$project_path"); done < <(find "$SOURCE_TMP" -maxdepth 4 -type f -name project.yml -print)
+            while IFS= read -r project_path; do
+              PROJECT_FILES+=("$project_path")
+            done < <(
+              find "$SOURCE_TMP" -maxdepth 5 -type f -name project.yml -print
+            )
+
             if [ "${#PROJECT_FILES[@]}" -ne 1 ]; then
-              echo "Source ZIP must contain exactly one project.yml." >&2
+              echo "ERROR: ZIP must contain exactly one project.yml." >&2
+              printf '%s\n' "${PROJECT_FILES[@]}" >&2
               exit 1
             fi
+
             SOURCE_ROOT="$(dirname "${PROJECT_FILES[0]}")"
-            ARCHIVE_NAME="$(basename "$ARCHIVE")"
-            SOURCE_VERSION="$(tr -d '\r\n' < "$SOURCE_ROOT/VERSION")"
-            test "$ARCHIVE_NAME" = "KnockIOS-v${SOURCE_VERSION}-source.zip"
-            find . -mindepth 1 -maxdepth 1 ! -name .git ! -name "$ARCHIVE_NAME" -exec rm -rf {} +
+
+            if [ ! -f "$SOURCE_ROOT/VERSION" ]; then
+              echo "ERROR: VERSION file missing from source ZIP." >&2
+              exit 1
+            fi
+
+            find . -mindepth 1 -maxdepth 1 \
+              ! -name .git \
+              ! -name "$(basename "$ARCHIVE")" \
+              -exec rm -rf {} +
+
             rsync -a "$SOURCE_ROOT/" ./
           fi
+
           test -f project.yml
           test -f VERSION
 
-      - name: Validate source checkpoint and reverse-engineering tools
+          VERSION="$(tr -d '\r\n' < VERSION)"
+          echo "Source version: $VERSION"
+
+      - name: Validate source checkpoint and tools
+        shell: bash
         run: |
           set -euo pipefail
+
           VERSION="$(tr -d '\r\n' < VERSION)"
+          test -n "$VERSION"
+
           grep -Fq "MARKETING_VERSION: \"${VERSION%-dev}\"" project.yml
+
           python3 -m py_compile Tools/*.py Tests/test-*.py
+
           python3 Tests/test-signal-schema-parser.py
           python3 Tests/test-signal-schema-summary.py
+
           bash -n Tests/*.sh
 
       - name: Run protocol smoke tests
+        shell: bash
         run: |
           set -euo pipefail
           ./Tests/run-all-smoke.sh
 
       - name: Select Xcode
+        shell: bash
         run: |
+          set -euo pipefail
           sudo xcode-select -s /Applications/Xcode_16.4.app
           xcodebuild -version
 
       - name: Install XcodeGen
-        run: brew install xcodegen
-
-      - name: Generate Xcode project
-        run: xcodegen generate
-
-      - name: Build unsigned app
+        shell: bash
         run: |
           set -euo pipefail
+          brew install xcodegen
+
+      - name: Generate Xcode project
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodegen generate
+
+      - name: Build unsigned app
+        shell: bash
+        run: |
+          set -euo pipefail
+
           xcodebuild \
             -project KnockIOS.xcodeproj \
             -scheme KnockIOS \
@@ -90,21 +135,34 @@ jobs:
             build
 
       - name: Package unsigned IPA
+        shell: bash
         run: |
           set -euo pipefail
+
           APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/KnockIOS.app"
+
           test -d "$APP_PATH"
+
           mkdir -p build/ipa/Payload
           cp -R "$APP_PATH" build/ipa/Payload/
+
           cd build/ipa
           /usr/bin/zip -qry ../../KnockIOS-unsigned.ipa Payload
           cd ../..
+
           /usr/bin/unzip -t KnockIOS-unsigned.ipa
-          shasum -a 256 KnockIOS-unsigned.ipa > KnockIOS-unsigned.ipa.sha256
+
+          shasum -a 256 KnockIOS-unsigned.ipa \
+            > KnockIOS-unsigned.ipa.sha256
+
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy \
+            -c 'Print :CFBundleIdentifier' \
+            "$APP_PATH/Info.plist")
+
           {
             echo "version=$(tr -d '\r\n' < VERSION)"
             echo "commit=${GITHUB_SHA}"
-            echo "bundle_id=com.knock.ios"
+            echo "bundle_id=${BUNDLE_ID}"
             echo "artifact=KnockIOS-unsigned.ipa"
             echo "sha256=$(awk '{print $1}' KnockIOS-unsigned.ipa.sha256)"
           } > KnockIOS-build-manifest.txt
