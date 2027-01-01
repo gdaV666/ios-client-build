@@ -1,15 +1,45 @@
 
-      - name: Extract source archive
+name: Build iOS App
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout build repository
+        uses: actions/checkout@v4
+
+      - name: Download private source repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.SOURCE_REPOSITORY }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: private-source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Find and extract source ZIP
         shell: bash
         run: |
           set -eo pipefail
 
           SOURCE_REPO="$GITHUB_WORKSPACE/private-source"
           SOURCE_TMP="$RUNNER_TEMP/ios-source"
-
-          echo "Searching private source repository..."
-
           ARCHIVE_LIST="$RUNNER_TEMP/source-archives.txt"
+
+          if [ ! -d "$SOURCE_REPO" ]; then
+            echo "ERROR: Private source repository was not checked out."
+            exit 1
+          fi
 
           find "$SOURCE_REPO" \
             -type d -name .git -prune -o \
@@ -21,16 +51,14 @@
           echo "ZIP files found: $ARCHIVE_COUNT"
 
           if [ "$ARCHIVE_COUNT" -eq 0 ]; then
-            echo "ERROR: No ZIP file found in private repository."
-            echo "Check that the source ZIP has been uploaded."
-            echo "Private repository: configured through SOURCE_REPOSITORY."
+            echo "ERROR: No source ZIP found."
+            echo "Check the private repository and ZIP upload location."
             exit 1
           fi
 
           if [ "$ARCHIVE_COUNT" -gt 1 ]; then
-            echo "ERROR: Multiple ZIP files found."
+            echo "ERROR: Multiple source ZIP files found."
             cat "$ARCHIVE_LIST"
-            echo "Keep only one source ZIP."
             exit 1
           fi
 
@@ -43,29 +71,26 @@
 
           /usr/bin/unzip -q "$ARCHIVE" -d "$SOURCE_TMP"
 
-          PROJECT_FILE="$RUNNER_TEMP/project-path.txt"
+          PROJECT_LIST="$RUNNER_TEMP/project-paths.txt"
 
           find "$SOURCE_TMP" \
             -maxdepth 5 \
             -type f \
             -name project.yml \
-            -print > "$PROJECT_FILE"
+            -print > "$PROJECT_LIST"
 
-          PROJECT_COUNT="$(awk 'END {print NR+0}' "$PROJECT_FILE")"
+          PROJECT_COUNT="$(awk 'END {print NR+0}' "$PROJECT_LIST")"
 
           if [ "$PROJECT_COUNT" -ne 1 ]; then
             echo "ERROR: Expected exactly one project.yml."
-            cat "$PROJECT_FILE"
+            cat "$PROJECT_LIST"
             exit 1
           fi
 
-          PROJECT_PATH="$(cat "$PROJECT_FILE")"
+          PROJECT_PATH="$(cat "$PROJECT_LIST")"
           SOURCE_ROOT="$(dirname "$PROJECT_PATH")"
 
-          if [ ! -f "$SOURCE_ROOT/VERSION" ]; then
-            echo "ERROR: VERSION file missing."
-            exit 1
-          fi
+          test -f "$SOURCE_ROOT/VERSION"
 
           VERSION="$(tr -d '\r\n' < "$SOURCE_ROOT/VERSION")"
 
@@ -83,3 +108,110 @@
           test -f VERSION
 
           echo "Source extraction completed."
+
+      - name: Validate source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          VERSION="$(tr -d '\r\n' < VERSION)"
+
+          grep -Fq \
+            "MARKETING_VERSION: \"${VERSION%-dev}\"" \
+            project.yml
+
+          python3 -m py_compile Tools/*.py Tests/test-*.py
+
+          python3 Tests/test-signal-schema-parser.py
+          python3 Tests/test-signal-schema-summary.py
+
+          bash -n Tests/*.sh
+
+      - name: Run protocol smoke tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./Tests/run-all-smoke.sh
+
+      - name: Select Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode_16.4.app
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install xcodegen
+
+      - name: Generate Xcode project
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodegen generate
+
+      - name: Build unsigned iOS app
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          xcodebuild \
+            -project KnockIOS.xcodeproj \
+            -scheme KnockIOS \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package iOS IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/KnockIOS.app"
+
+          test -d "$APP_PATH"
+
+          mkdir -p build/ipa/Payload
+
+          cp -R "$APP_PATH" build/ipa/Payload/
+
+          cd build/ipa
+
+          /usr/bin/zip -qry ../../ios-client.ipa Payload
+
+          cd ../..
+
+          /usr/bin/unzip -t ios-client.ipa
+
+          shasum -a 256 ios-client.ipa \
+            > ios-client.ipa.sha256
+
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy \
+            -c 'Print :CFBundleIdentifier' \
+            "$APP_PATH/Info.plist")
+
+          {
+            echo "version=$(tr -d '\r\n' < VERSION)"
+            echo "commit=${GITHUB_SHA}"
+            echo "bundle_id=${BUNDLE_ID}"
+            echo "artifact=ios-client.ipa"
+            echo "sha256=$(awk '{print $1}' ios-client.ipa.sha256)"
+          } > build-manifest.txt
+
+      - name: Upload iOS build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iOS-Unsigned-Build
+          path: |
+            ios-client.ipa
+            ios-client.ipa.sha256
+            build-manifest.txt
+          if-no-files-found: error
+          retention-days: 14
